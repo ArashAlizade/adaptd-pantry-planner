@@ -39,54 +39,72 @@ def miles(lat1, lon1, lat2, lon2):
 
 # ------------------------------------------------------------------ model
 @st.cache_data(show_spinner=False)
-def solve(demand_lo, demand_hi, supply_lo, supply_hi, lbs_per_visit, reach, circuity,
-          hh_per_hour, hours_cap, new_hours, n_min, n_max, priority, walkup_only,
+def solve(demand_lo, demand_hi, supply_lo, supply_hi, lbs_per_visit, reach_walk, reach_car,
+          circuity, hh_per_hour, hours_cap, new_hours, n_min, n_max, priority, walkup_only,
           include_hot_meal, cand_types, allow_new):
+    """Car/no-car model. Two demand groups per tract:
+    - car households: reach_car miles, may use any site (incl. drive-up)
+    - no-car households: reach_walk miles, walk-up/open sites only
+    """
     tracts, existing, cand = load()
     ex = existing.copy()
     if not include_hot_meal:
         ex = ex[ex.subtype.str.strip() != "Hot Meal"]
     hrs = ex.weekly_hours_walkup if walkup_only else ex.weekly_hours
-    ex = ex.assign(capacity=np.minimum(hrs, hours_cap) * hh_per_hour)
-    ca = cand[cand.subtype.isin(cand_types)].assign(capacity=new_hours * hh_per_hour) if allow_new else cand.iloc[0:0].assign(capacity=0.0)
+    ex = ex.assign(capacity=np.minimum(hrs, hours_cap) * hh_per_hour,
+                   open_hours=np.minimum(ex.weekly_hours, hours_cap) * hh_per_hour,
+                   walk_ok=(ex.weekly_hours_walkup > 0))
+    ca = (cand[cand.subtype.isin(cand_types)].assign(capacity=new_hours * hh_per_hour, walk_ok=True)
+          if allow_new else cand.iloc[0:0].assign(capacity=0.0, walk_ok=True))
     sites = pd.concat([ex, ca], ignore_index=True)
     nE, nC, nS, nT = len(ex), len(ca), len(ex) + len(ca), len(tracts)
 
     dist = miles(tracts.lat.values, tracts.lon.values, sites.lat.values, sites.lon.values) * circuity
-    ti, sj = np.nonzero((dist <= reach) & (sites.capacity.values[None, :] > 0))
-    nP = len(ti)                                   # reachable tract-site pairs
+    cap_pos = sites.capacity.values[None, :] > 0
+    # group 0 = car households; group 1 = no-car households
+    ok0 = (dist <= reach_car) & cap_pos
+    ok1 = (dist <= reach_walk) & cap_pos & sites.walk_ok.values[None, :]
+    ti0, sj0 = np.nonzero(ok0)
+    ti1, sj1 = np.nonzero(ok1)
+    ti = np.concatenate([ti0, ti1]); sj = np.concatenate([sj0, sj1])
+    grp = np.concatenate([np.zeros(len(ti0), int), np.ones(len(ti1), int)])
+    nP = len(ti)
 
     base = tracts.food_insecure_hh.values
-    dem = {0: base * demand_lo, 1: base * demand_lo, 2: base * demand_hi, 3: base * demand_hi}
+    car_share = 1 - tracts.no_vehicle_share.values
+    base_g = np.where(grp == 0, (base * car_share)[ti], (base * (1 - car_share))[ti])  # per-pair group size (for bounds via group-demand rows)
+    dem_rate = {0: demand_lo, 1: demand_lo, 2: demand_hi, 3: demand_hi}
     sup = {0: supply_lo, 1: supply_hi, 2: supply_lo, 3: supply_hi}
     w = {"Coverage: most households served": np.ones(nT),
          "Need: highest food-insecurity rate first": 1 + tracts.food_insecure_rate.values / tracts.food_insecure_rate.max(),
          "Car-limited: fewest vehicles first": 1 + tracts.no_vehicle_share.values / tracts.no_vehicle_share.max()}[priority]
 
+    # demand rows: one per tract x group
+    drow = ti * 2 + grp
+    dem_g = {s: np.concatenate([base * car_share, base * (1 - car_share)]).reshape(2, nT).T.reshape(-1) * dem_rate[s]
+             for s in range(4)}  # length 2*nT, ordered tract0-car, tract0-nocar, tract1-car, ...
+
     def run(open_new, enforce_min=True):
-        """open_new: None -> optimise candidate choice; array -> fixed choice."""
-        nY = 4 * nP                                # y[s, pair] households served per week
-        nV = nY + nC                               # + x[candidate] open or not
+        nY = 4 * nP
+        nV = nY + nC
         c = np.zeros(nV)
+        tie = 1 + 0.02 * (grp == 1)   # tie-break: prefer serving no-car households among equal totals
         for s in range(4):
-            c[s * nP:(s + 1) * nP] = -w[ti] / 4.0  # maximise average over the four scenarios
-        c[nY:] = 1e-3                              # tiny cost so only useful sites open
+            c[s * nP:(s + 1) * nP] = -(w[ti] * tie) / 4.0
+        c[nY:] = 1e-3
         rows, cols, vals, ub, r = [], [], [], [], 0
         for s in range(4):
             off = s * nP
-            # demand: each tract cannot receive more than it seeks
-            rows += list(r + ti); cols += list(off + np.arange(nP)); vals += [1.0] * nP
-            ub += list(dem[s]); r += nT
-            # capacity: each site serves at most capacity (x capacity if candidate)
+            rows += list(r + drow); cols += list(off + np.arange(nP)); vals += [1.0] * nP
+            ub += list(dem_g[s]); r += 2 * nT
             rows += list(r + sj); cols += list(off + np.arange(nP)); vals += [1.0] * nP
             for k in range(nC):
                 rows.append(r + nE + k); cols.append(nY + k); vals.append(-ca.capacity.values[k])
             ub += list(ex.capacity.values) + [0.0] * nC; r += nS
-            # supply: total households served limited by pounds available
             rows += [r] * nP; cols += list(off + np.arange(nP)); vals += [1.0] * nP
             ub.append(sup[s] / lbs_per_visit); r += 1
         lb_con = [-np.inf] * r
-        if nC:                                     # number of new locations between min and max
+        if nC:
             rows += [r] * nC; cols += list(nY + np.arange(nC)); vals += [1.0] * nC
             lb_con.append(min(n_min, nC) if enforce_min else 0); ub.append(min(n_max, nC)); r += 1
         A = coo_matrix((vals, (rows, cols)), shape=(r, nV)).tocsr()
@@ -99,11 +117,10 @@ def solve(demand_lo, demand_hi, supply_lo, supply_hi, lbs_per_visit, reach, circ
                    integrality=integ, options={"time_limit": 60, "mip_rel_gap": 0.005})
         if res.x is None:
             return None
-        y = res.x[:nY].reshape(4, nP)
-        return y, np.round(res.x[nY:]).astype(int)
+        return res.x[:nY].reshape(4, nP), np.round(res.x[nY:]).astype(int)
 
     if nC and n_max > 0:
-        b = run(np.zeros(nC), enforce_min=False)   # baseline: existing network only
+        b = run(np.zeros(nC), enforce_min=False)
         o = run(None)
     else:
         b = o = run(None, enforce_min=False)
@@ -111,18 +128,30 @@ def solve(demand_lo, demand_hi, supply_lo, supply_hi, lbs_per_visit, reach, circ
         return None
     (yb, _), (yo, xo) = b, o
 
-    def per_tract(y):
-        return np.array([np.bincount(ti, weights=y[s], minlength=nT) for s in range(4)])
+    def per_tract(y, g=None):
+        out = []
+        for s in range(4):
+            yy = y[s] if g is None else np.where(grp == g, y[s], 0.0)
+            out.append(np.bincount(ti, weights=yy, minlength=nT))
+        return np.array(out)
 
     def per_site(y):
         return np.array([np.bincount(sj, weights=y[s], minlength=nS) for s in range(4)])
 
-    reachable_now = np.zeros(nT, bool); reachable_now[ti[sj < nE]] = True
     open_idx = np.concatenate([np.arange(nE), nE + np.nonzero(xo)[0]])
-    reachable_new = np.zeros(nT, bool); reachable_new[ti[np.isin(sj, open_idx)]] = True
-    return dict(tracts=tracts, sites=sites, nE=nE, x=xo, dem=np.array([dem[s] for s in range(4)]),
-                tb=per_tract(yb), to=per_tract(yo), sb=per_site(yb), so=per_site(yo),
-                reach_now=reachable_now, reach_new=reachable_new, pairs=nP)
+    def reach_mask(g_ok, idx):
+        m = np.zeros(nT, bool); sel = np.isin(sj, idx); m[ti[sel & (grp == g_ok)]] = True; return m
+    dem_nc = {s: dem_g[s].reshape(nT, 2)[:, 1] for s in range(4)}
+    return dict(tracts=tracts, sites=sites, nE=nE, x=xo,
+                dem=np.array([dem_g[s].reshape(nT, 2).sum(1) for s in range(4)]),
+                dem_nocar=np.array([dem_nc[s] for s in range(4)]),
+                tb=per_tract(yb), to=per_tract(yo),
+                tb_nc=per_tract(yb, 1), to_nc=per_tract(yo, 1),
+                sb=per_site(yb), so=per_site(yo),
+                reach_now=reach_mask(0, np.arange(nE)) | reach_mask(1, np.arange(nE)),
+                reach_new=reach_mask(0, open_idx) | reach_mask(1, open_idx),
+                reach_now_nc=reach_mask(1, np.arange(nE)), reach_new_nc=reach_mask(1, open_idx),
+                pairs=nP)
 
 
 # ------------------------------------------------------------------ sidebar
@@ -150,14 +179,17 @@ lbs = sb.slider("Pounds per household visit", 15, 60, 32)
 sb.caption("Supply range and pounds per visit are placeholders. Replace with operator figures.")
 
 sb.header("Reach and capacity")
-reach = sb.slider("Maximum travel distance (miles)", 0.25, 3.0, 0.5, 0.25)
+reach_walk = sb.slider("Reach without a car (miles, walking)", 0.25, 2.0, 0.5, 0.25)
+reach_car = sb.slider("Reach with a car (miles, driving)", 1.0, 6.0, 3.0, 0.5)
+sb.caption("Households are split by Census vehicle access. No-car households can only use "
+           "walk-up/open sites within walking reach; drive-up-only sites don't count for them.")
 circ = sb.slider("Street-network detour factor", 1.0, 1.6, 1.3, 0.05,
                  help="Straight-line distance is multiplied by this to approximate walking distance on streets.")
 hh_hr = sb.slider("Households served per site-hour", 5, 80, 25, 5)
 h_cap = sb.slider("Cap on weekly hours counted per existing site", 2, 45, 12,
                   help="Stops appointment-only offices open all week from counting as 40 hours of distribution.")
 walkup = sb.checkbox("Count only walk-up / open hours at existing sites", False,
-                     help="Excludes drive-up-only, appointment-only and age-restricted sessions.")
+                     help="Restricts even car households to walk-up hours. No-car households are always restricted.")
 hot = sb.checkbox("Include hot-meal-only sites", False)
 
 sb.header("Priority")
@@ -166,7 +198,7 @@ priority = sb.radio("Objective", ["Coverage: most households served",
                                   "Car-limited: fewest vehicles first"])
 
 with st.spinner("Solving..."):
-    R = solve(d_lo / 100, d_hi / 100, s_lo * 1000, s_hi * 1000, lbs, reach, circ, hh_hr, h_cap, new_hours,
+    R = solve(d_lo / 100, d_hi / 100, s_lo * 1000, s_hi * 1000, lbs, reach_walk, reach_car, circ, hh_hr, h_cap, new_hours,
               n_min, n_max, priority, walkup, hot, tuple(cand_types), allow_new)
 if R is None:
     st.error("No feasible plan. The minimum number of new locations may exceed the candidates selected.")
@@ -184,10 +216,18 @@ c1.metric("Households seeking food / week", f"{dem_k:,.0f}")
 c2.metric("Served by current network", f"{base_k:,.0f}", f"{base_k / dem_k:.0%} of demand", delta_color="off")
 c3.metric("Served with new locations", f"{opt_k:,.0f}", f"+{max(opt_k - base_k, 0):,.0f} households")
 c4.metric("New locations opened", int(R["x"].sum()), f"of {n_max} allowed" if allow_new else "none allowed", delta_color="off")
-c1, c2 = st.columns(2)
-c1.metric("Food-insecure households with any site in reach (current)",
-          f"{T.food_insecure_hh[R['reach_now']].sum() / fi_total:.0%}")
-c2.metric("With new locations", f"{T.food_insecure_hh[R['reach_new']].sum() / fi_total:.0%}")
+nc_hh = (T.food_insecure_hh * T.no_vehicle_share)
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Any site in reach (all food-insecure households)",
+          f"{T.food_insecure_hh[R['reach_now']].sum() / fi_total:.0%}",
+          f"{T.food_insecure_hh[R['reach_new']].sum() / fi_total:.0%} with new sites", delta_color="off")
+c2.metric("In reach for NO-CAR households",
+          f"{nc_hh[R['reach_now_nc']].sum() / nc_hh.sum():.0%}",
+          f"{nc_hh[R['reach_new_nc']].sum() / nc_hh.sum():.0%} with new sites", delta_color="off")
+dem_nc_k, srv_nc_b, srv_nc_o = R["dem_nocar"][k].sum(), R["tb_nc"][k].sum(), R["to_nc"][k].sum()
+c3.metric("No-car households seeking food / week", f"{dem_nc_k:,.0f}")
+c4.metric("No-car households served", f"{srv_nc_o:,.0f}",
+          f"{srv_nc_b:,.0f} with current network", delta_color="off")
 
 st.subheader("All four scenarios, one set of locations")
 tab = pd.DataFrame({"Scenario": SCENARIOS,
@@ -203,8 +243,9 @@ st.caption("The model picks one set of new locations that does best on average a
            "If 'served' equals the supply limit, food is the binding constraint and more sites will not help.")
 
 # ------------------------------------------------------------------ map
-tr = T.assign(demand=R["dem"][k], served=R["to"][k])
+tr = T.assign(demand=R["dem"][k], served=R["to"][k], demand_nc=R["dem_nocar"][k], served_nc=R["to_nc"][k])
 tr["unmet"] = (tr.demand - tr.served).clip(lower=0)
+tr["unmet_nc"] = (tr.demand_nc - tr.served_nc).clip(lower=0)
 tr["unmet_share"] = np.where(tr.demand > 0, tr.unmet / tr.demand, 0)
 tr["radius"] = 60 + 22 * np.sqrt(tr.demand)
 tr["color"] = tr.unmet_share.map(lambda u: [int(60 + 180 * u), int(150 - 110 * u), int(170 - 130 * u), 150])
@@ -237,20 +278,23 @@ with a:
                  hide_index=True)
     st.download_button("Download new locations (CSV)", out.to_csv(index=False), "adaptd_new_locations.csv")
 with b:
-    st.subheader("Tracts with the most unmet demand")
-    gap = tr.sort_values("unmet", ascending=False).head(25)[
-        ["geoid", "food_insecure_rate", "no_vehicle_share", "demand", "served", "unmet"]].rename(columns={
+    st.subheader("Tracts with the most unmet NO-CAR demand")
+    gap = tr.sort_values("unmet_nc", ascending=False).head(25)[
+        ["geoid", "food_insecure_rate", "no_vehicle_share", "demand", "served", "unmet", "unmet_nc"]].rename(columns={
         "geoid": "Tract", "food_insecure_rate": "Food insecure", "no_vehicle_share": "No vehicle",
-        "demand": "Seeking/week", "served": "Served", "unmet": "Unmet"})
+        "demand": "Seeking/week", "served": "Served", "unmet": "Unmet", "unmet_nc": "Unmet (no car)"})
     st.dataframe(gap.style.format({"Food insecure": "{:.0%}", "No vehicle": "{:.0%}", "Seeking/week": "{:,.0f}",
-                                   "Served": "{:,.0f}", "Unmet": "{:,.0f}"}), hide_index=True)
+                                   "Served": "{:,.0f}", "Unmet": "{:,.0f}", "Unmet (no car)": "{:,.0f}"}), hide_index=True)
     st.download_button("Download all tract results (CSV)", tr.drop(columns=["radius", "color", "tip"]).to_csv(index=False),
                        "adaptd_tract_results.csv")
 
 with st.expander("Data, model and limits"):
     st.markdown(f"""
-**Model.** Mixed-integer program (HiGHS). Chooses which candidate hosts to open and assigns households in each
-tract to sites within reach, subject to site capacity, total food supply and tract demand. Existing sites stay open.
+**Model.** Mixed-integer program (HiGHS). Each tract's demand is split into car and no-car households
+(ACS vehicle data). Car households may use any site within driving reach; no-car households only walk-up/open
+sites within walking reach - drive-up-only pantries do not cover them. The model chooses which candidate hosts
+to open and assigns both groups to sites, subject to site capacity, total food supply and group demand.
+Existing sites stay open.
 {R['pairs']:,} reachable tract-site pairs in this run.
 
 **Data in the model**
@@ -260,7 +304,7 @@ tract to sites within reach, subject to site capacity, total food supply and tra
 
 **Assumptions to replace with real figures**
 - Share of food-insecure households seeking food per week, pounds per visit, total supply, households served per site-hour.
-- Reach is straight-line distance times a detour factor from the tract centre, not walk or bus time by hour of day.
+- Reach is straight-line distance times a detour factor from the tract centre, not walk or bus time by hour of day. Transit riders are treated as no-car walkers until GTFS travel times are added.
 
 **Not included yet**
 - Gleaners and Forgotten Harvest mobile stops and partner pantries missing from the City map.
