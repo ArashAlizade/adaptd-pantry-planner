@@ -229,84 +229,150 @@ c3.metric("No-car households seeking food / week", f"{dem_nc_k:,.0f}")
 c4.metric("No-car households served", f"{srv_nc_o:,.0f}",
           f"{srv_nc_b:,.0f} with current network", delta_color="off")
 
-st.subheader("All four scenarios, one set of locations")
-tab = pd.DataFrame({"Scenario": SCENARIOS,
-                    "Demand (households/week)": R["dem"].sum(1),
-                    "Supply limit (households/week)": [s_lo * 1000 / lbs, s_hi * 1000 / lbs, s_lo * 1000 / lbs, s_hi * 1000 / lbs],
-                    "Served, current": R["tb"].sum(1), "Served, with new": R["to"].sum(1)})
-tab["Gain"] = tab["Served, with new"] - tab["Served, current"]
-tab["% of demand met, current"] = tab["Served, current"] / tab["Demand (households/week)"]
-tab["% of demand met, with new"] = tab["Served, with new"] / tab["Demand (households/week)"]
-st.dataframe(tab.style.format({c: "{:,.0f}" for c in tab.columns[1:6]} | {c: "{:.0%}" for c in tab.columns[6:]}),
-             hide_index=True)
-st.caption("The model picks one set of new locations that does best on average across the four scenarios. "
-           "If 'served' equals the supply limit, food is the binding constraint and more sites will not help.")
+# ================================================================== tabs
+tab_map, tab_ins, tab_loc, tab_tech = st.tabs(
+    ["Coverage map", "Results & insights", "Locations & gaps", "Technical details"])
 
-# ------------------------------------------------------------------ map
+scen_df = pd.DataFrame({"Scenario": SCENARIOS,
+                        "Demand (households/week)": R["dem"].sum(1),
+                        "Supply limit (households/week)": [s_lo * 1000 / lbs, s_hi * 1000 / lbs,
+                                                           s_lo * 1000 / lbs, s_hi * 1000 / lbs],
+                        "Served, current": R["tb"].sum(1), "Served, with new": R["to"].sum(1)})
+scen_df["Gain"] = scen_df["Served, with new"] - scen_df["Served, current"]
+scen_df["% met, current"] = scen_df["Served, current"] / scen_df["Demand (households/week)"]
+scen_df["% met, with new"] = scen_df["Served, with new"] / scen_df["Demand (households/week)"]
+
 tr = T.assign(demand=R["dem"][k], served=R["to"][k], demand_nc=R["dem_nocar"][k], served_nc=R["to_nc"][k])
 tr["unmet"] = (tr.demand - tr.served).clip(lower=0)
 tr["unmet_nc"] = (tr.demand_nc - tr.served_nc).clip(lower=0)
 tr["unmet_share"] = np.where(tr.demand > 0, tr.unmet / tr.demand, 0)
-tr["radius"] = 60 + 22 * np.sqrt(tr.demand)
-tr["color"] = tr.unmet_share.map(lambda u: [int(60 + 180 * u), int(150 - 110 * u), int(170 - 130 * u), 150])
-tr["tip"] = tr.apply(lambda r: f"Tract {r.geoid}: {r.demand:.0f} seeking, {r.served:.0f} served, {r.unmet_share:.0%} unmet", axis=1)
-ex_map = S.iloc[:nE].assign(served=R["so"][k][:nE])
-ex_map["tip"] = ex_map.apply(lambda r: f"{r['name']} (existing): {r.served:.0f} of {r.capacity:.0f} households/week", axis=1)
-new_map = S.iloc[nE:][R["x"] == 1].assign(served=R["so"][k][nE:][R["x"] == 1])
-new_map["tip"] = new_map.apply(lambda r: f"NEW: {r['name']} ({r.subtype}): {r.served:.0f} households/week", axis=1)
-layers = [
-    pdk.Layer("ScatterplotLayer", tr, get_position="[lon, lat]", get_radius="radius", get_fill_color="color", pickable=True),
-    pdk.Layer("ScatterplotLayer", ex_map, get_position="[lon, lat]", get_radius=90, get_fill_color=[20, 20, 20, 230],
-              get_line_color=[255, 255, 255], stroked=True, line_width_min_pixels=1, pickable=True),
-    pdk.Layer("ScatterplotLayer", new_map, get_position="[lon, lat]", get_radius=170, get_fill_color=[255, 200, 0, 240],
-              get_line_color=[0, 0, 0], stroked=True, line_width_min_pixels=2, pickable=True),
-]
-st.subheader("Map")
-st.pydeck_chart(pdk.Deck(layers=layers, map_style="light", tooltip={"text": "{tip}"},
-                         initial_view_state=pdk.ViewState(latitude=42.375, longitude=-83.10, zoom=10.3)))
-st.caption("Circles = census tracts, sized by households seeking food; teal = demand met, red = unmet. "
-           "Black dots = existing sites. Yellow dots = new locations chosen by the model.")
+nc_hh = T.food_insecure_hh * T.no_vehicle_share
 
-# ------------------------------------------------------------------ tables
-a, b = st.columns(2)
-with a:
-    st.subheader("New locations chosen")
-    out = new_map[["name", "subtype", "address", "zip", "served", "capacity"]].rename(columns={
-        "name": "Location", "subtype": "Type", "address": "Address", "zip": "ZIP",
-        "served": "Households/week", "capacity": "Capacity"}).sort_values("Households/week", ascending=False)
-    st.dataframe(out.style.format({"Households/week": "{:,.0f}", "Capacity": "{:,.0f}", "ZIP": "{:.0f}"}, na_rep=""),
-                 hide_index=True)
-    st.download_button("Download new locations (CSV)", out.to_csv(index=False), "adaptd_new_locations.csv")
-with b:
-    st.subheader("Tracts with the most unmet NO-CAR demand")
-    gap = tr.sort_values("unmet_nc", ascending=False).head(25)[
-        ["geoid", "food_insecure_rate", "no_vehicle_share", "demand", "served", "unmet", "unmet_nc"]].rename(columns={
-        "geoid": "Tract", "food_insecure_rate": "Food insecure", "no_vehicle_share": "No vehicle",
-        "demand": "Seeking/week", "served": "Served", "unmet": "Unmet", "unmet_nc": "Unmet (no car)"})
-    st.dataframe(gap.style.format({"Food insecure": "{:.0%}", "No vehicle": "{:.0%}", "Seeking/week": "{:,.0f}",
-                                   "Served": "{:,.0f}", "Unmet": "{:,.0f}", "Unmet (no car)": "{:,.0f}"}), hide_index=True)
-    st.download_button("Download all tract results (CSV)", tr.drop(columns=["radius", "color", "tip"]).to_csv(index=False),
-                       "adaptd_tract_results.csv")
+# ------------------------------------------------------------------ map tab
+with tab_map:
+    m = tr.copy()
+    m["radius"] = 60 + 22 * np.sqrt(m.demand)
+    m["color"] = m.unmet_share.map(lambda u: [int(60 + 180 * u), int(150 - 110 * u), int(170 - 130 * u), 150])
+    m["tip"] = m.apply(lambda r: f"Tract {r.geoid}: {r.demand:.0f} seeking ({r.demand_nc:.0f} no-car), "
+                                 f"{r.served:.0f} served, {r.unmet_share:.0%} unmet", axis=1)
+    ex_map = S.iloc[:nE].assign(served=R["so"][k][:nE])
+    ex_map["tip"] = ex_map.apply(lambda r: f"{r['name']} (existing): {r.served:.0f} of {r.capacity:.0f} households/week", axis=1)
+    new_map = S.iloc[nE:][R["x"] == 1].assign(served=R["so"][k][nE:][R["x"] == 1])
+    new_map["tip"] = new_map.apply(lambda r: f"NEW: {r['name']} ({r.subtype}): {r.served:.0f} households/week", axis=1)
+    st.pydeck_chart(pdk.Deck(layers=[
+        pdk.Layer("ScatterplotLayer", m, get_position="[lon, lat]", get_radius="radius",
+                  get_fill_color="color", pickable=True),
+        pdk.Layer("ScatterplotLayer", ex_map, get_position="[lon, lat]", get_radius=90,
+                  get_fill_color=[20, 20, 20, 230], get_line_color=[255, 255, 255], stroked=True,
+                  line_width_min_pixels=1, pickable=True),
+        pdk.Layer("ScatterplotLayer", new_map, get_position="[lon, lat]", get_radius=170,
+                  get_fill_color=[255, 200, 0, 240], get_line_color=[0, 0, 0], stroked=True,
+                  line_width_min_pixels=2, pickable=True)],
+        map_style="light", tooltip={"text": "{tip}"},
+        initial_view_state=pdk.ViewState(latitude=42.375, longitude=-83.10, zoom=10.3)))
+    st.caption("Circles = census tracts, sized by households seeking food; teal = demand met, red = unmet. "
+               "Black dots = existing sites. Yellow dots = new locations chosen by the model. "
+               f"Shown: {scen}.")
 
-with st.expander("Data, model and limits"):
+# ------------------------------------------------------------------ insights tab
+with tab_ins:
+    st.subheader("All four scenarios, one set of locations")
+    st.dataframe(scen_df.style.format({c: "{:,.0f}" for c in scen_df.columns[1:6]} |
+                                      {c: "{:.0%}" for c in scen_df.columns[6:]}), hide_index=True)
+    st.subheader("What the model run says")
+    bullets = []
+    for i, row in scen_df.iterrows():
+        sup_lim = row["Supply limit (households/week)"]
+        if row["Served, with new"] >= sup_lim - 1:
+            bullets.append(f"**{row.Scenario}:** food supply is the binding constraint "
+                           f"({sup_lim:,.0f} households/week). Opening more sites cannot raise service; "
+                           f"more pounds of food can.")
+        elif row["% met, with new"] >= 0.999:
+            bullets.append(f"**{row.Scenario}:** demand is fully met; the network has slack.")
+        else:
+            bullets.append(f"**{row.Scenario}:** reach and site capacity bind - "
+                           f"{row['% met, with new']:.0%} of demand met. New locations gain "
+                           f"{row.Gain:,.0f} households/week here.")
+    pct_all_b = T.food_insecure_hh[R["reach_now"]].sum() / fi_total
+    pct_nc_b = nc_hh[R["reach_now_nc"]].sum() / nc_hh.sum()
+    pct_nc_o = nc_hh[R["reach_new_nc"]].sum() / nc_hh.sum()
+    bullets.append(f"**Car-access gap:** {pct_all_b:.0%} of food-insecure households have some site in reach, "
+                   f"but only {pct_nc_b:.0%} of no-car households have a usable walk-up site within "
+                   f"{reach_walk:g} mi walking ({pct_nc_o:.0%} after adding the chosen locations).")
+    if len(new_map):
+        by_type = new_map.subtype.value_counts()
+        zips = sorted(set(int(z) for z in new_map.zip.dropna()))
+        bullets.append(f"**Chosen locations:** {int(R['x'].sum())} new sites - "
+                       + ", ".join(f"{v} {k.lower()}{'s' if v > 1 else ''}" for k, v in by_type.items())
+                       + (f"; ZIPs {', '.join(map(str, zips))}." if zips else "."))
+    worst = tr.sort_values("unmet_nc", ascending=False).head(5)
+    bullets.append("**Largest remaining no-car gaps (tracts):** "
+                   + "; ".join(f"{r.geoid} ({r.unmet_nc:,.0f} hh/wk unmet)" for r in worst.itertuples()) + ".")
+    for b in bullets:
+        st.markdown("- " + b)
+    st.caption("Generated from the current slider settings and solution. Demand and supply are "
+               "assumption-driven estimates; see Technical details.")
+
+# ------------------------------------------------------------------ locations tab
+with tab_loc:
+    a, b = st.columns(2)
+    with a:
+        st.subheader("New locations chosen")
+        out = new_map[["name", "subtype", "address", "zip", "served", "capacity"]].rename(columns={
+            "name": "Location", "subtype": "Type", "address": "Address", "zip": "ZIP",
+            "served": "Households/week", "capacity": "Capacity"}).sort_values("Households/week", ascending=False)
+        st.dataframe(out.style.format({"Households/week": "{:,.0f}", "Capacity": "{:,.0f}", "ZIP": "{:.0f}"},
+                                      na_rep=""), hide_index=True)
+        st.download_button("Download new locations (CSV)", out.to_csv(index=False), "adaptd_new_locations.csv")
+    with b:
+        st.subheader("Tracts with the most unmet NO-CAR demand")
+        gap = tr.sort_values("unmet_nc", ascending=False).head(25)[
+            ["geoid", "food_insecure_rate", "no_vehicle_share", "demand", "served", "unmet", "unmet_nc"]].rename(
+            columns={"geoid": "Tract", "food_insecure_rate": "Food insecure", "no_vehicle_share": "No vehicle",
+                     "demand": "Seeking/week", "served": "Served", "unmet": "Unmet", "unmet_nc": "Unmet (no car)"})
+        st.dataframe(gap.style.format({"Food insecure": "{:.0%}", "No vehicle": "{:.0%}",
+                                       "Seeking/week": "{:,.0f}", "Served": "{:,.0f}", "Unmet": "{:,.0f}",
+                                       "Unmet (no car)": "{:,.0f}"}), hide_index=True)
+        st.download_button("Download all tract results (CSV)",
+                           tr.drop(columns=["unmet_share"]).to_csv(index=False), "adaptd_tract_results.csv")
+
+# ------------------------------------------------------------------ technical tab
+with tab_tech:
     st.markdown(f"""
-**Model.** Mixed-integer program (HiGHS). Each tract's demand is split into car and no-car households
-(ACS vehicle data). Car households may use any site within driving reach; no-car households only walk-up/open
-sites within walking reach - drive-up-only pantries do not cover them. The model chooses which candidate hosts
-to open and assigns both groups to sites, subject to site capacity, total food supply and group demand.
-Existing sites stay open.
-{R['pairs']:,} reachable tract-site pairs in this run.
+### Optimization model
+Capacitated maximal-covering location model with car/no-car demand groups, solved as a
+mixed-integer linear program (HiGHS via scipy, 60 s limit, 0.5% gap).
 
-**Data in the model**
-- Demand points: {len(T)} Detroit census tracts. Households from ACS 2020-24; adult food-insecurity rate from CDC PLACES (2025 release), applied to households.
-- Existing sites: {len(existing)} locations on the City of Detroit Food Pantry Finder (layer last edited Nov 2025), hours hand-coded.
-- Candidate hosts: {len(cand)} sites: open schools (City of Detroit, Nov 2026), public libraries (2024), recreation centers (2016 layer, verify).
+**Decisions.** x_j in {{0,1}}: open candidate host j (existing sites fixed open).
+y_ijgs >= 0: households/week from tract i, group g (car / no-car), served at site j in scenario s.
 
-**Assumptions to replace with real figures**
-- Share of food-insecure households seeking food per week, pounds per visit, total supply, households served per site-hour.
-- Reach is straight-line distance times a detour factor from the tract centre, not walk or bus time by hour of day. Transit riders are treated as no-car walkers until GTFS travel times are added.
+**Reachability.** Car group: street-adjusted distance <= {reach_car:g} mi, any site.
+No-car group: <= {reach_walk:g} mi and walk-up/open sites only (drive-up-only sites excluded).
+Street adjustment = straight-line distance x {circ:g}. {R["pairs"]:,} reachable tract-site-group pairs in this run.
 
-**Not included yet**
-- Gleaners and Forgotten Harvest mobile stops and partner pantries missing from the City map.
-- Days and hours of new sessions, host availability, opening cost, and eligibility rules.
+**Objective.** Maximize the average over 4 scenarios of weighted households served,
+with a 2% tie-break bonus for no-car households and a tiny penalty per opened site.
+
+**Constraints.** (1) Service to each tract-group <= its demand; (2) flow through each site <= capacity
+(x capacity x_j for candidates); (3) total served <= pounds available / pounds per visit;
+(4) {n_min}-{n_max} new locations. Baseline run forces all x_j = 0.
+
+### Data
+| Layer | Source | Vintage |
+|---|---|---|
+| {len(T)} census tracts: households, no-vehicle share | ACS 5-year | 2020-2024 |
+| Adult food-insecurity rate per tract | CDC PLACES (model-based) | 2025 release |
+| {len(existing)} existing sites and hours | City of Detroit Food Pantry Finder | layer edited Nov 2025 |
+| {len(cand)} candidate hosts | City open data: schools, libraries, rec centers | 2026 / 2024 / 2016 |
+
+### Assumptions set by the sliders
+Demand rate ({d_lo}-{d_hi}% of food-insecure households/week), supply ({s_lo}k-{s_hi}k lb/week),
+{lbs} lb per visit, {hh_hr} households per site-hour, {new_hours:g} h/week at new sites,
+existing-site hours capped at {h_cap} h/week.
+
+### Known limits
+- Reach is distance-based; DDOT/SMART transit times not yet included - transit riders are treated as walkers.
+- Gleaners / Forgotten Harvest mobile stops are missing from the existing-site layer; current coverage is understated.
+- Demand and supply are estimates, not observed utilization; treat outputs as planning ranges.
+- Recreation-center layer dates from 2016; verify before use as candidates.
 """)
