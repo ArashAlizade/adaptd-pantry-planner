@@ -29,6 +29,14 @@ def load():
     return tracts, existing, cand
 
 
+@st.cache_data
+def load_transit():
+    import json
+    tp = pd.read_csv(DATA / "transit_pairs.csv", dtype={"geoid": str})
+    routes = json.load(open(DATA / "bus_routes.json"))
+    return tp, routes
+
+
 def miles(lat1, lon1, lat2, lon2):
     """Straight-line (haversine) distance matrix in miles."""
     p1, p2 = np.radians(lat1)[:, None], np.radians(lat2)[None, :]
@@ -41,7 +49,7 @@ def miles(lat1, lon1, lat2, lon2):
 @st.cache_data(show_spinner=False)
 def solve(demand_lo, demand_hi, supply_lo, supply_hi, lbs_per_visit, reach_walk, reach_car,
           circuity, hh_per_hour, hours_cap, new_hours, n_min, n_max, priority, walkup_only,
-          include_hot_meal, cand_types, allow_new):
+          include_hot_meal, cand_types, allow_new, use_transit):
     """Car/no-car model. Two demand groups per tract:
     - car households: reach_car miles, may use any site (incl. drive-up)
     - no-car households: reach_walk miles, walk-up/open sites only
@@ -64,8 +72,25 @@ def solve(demand_lo, demand_hi, supply_lo, supply_hi, lbs_per_visit, reach_walk,
     # group 0 = car households; group 1 = no-car households
     ok0 = (dist <= reach_car) & cap_pos
     ok1 = (dist <= reach_walk) & cap_pos & sites.walk_ok.values[None, :]
-    ti0, sj0 = np.nonzero(ok0)
-    ti1, sj1 = np.nonzero(ok1)
+    if use_transit:                      # DDOT same-route bus connection extends no-car reach
+        tp, _ = load_transit()
+        t_idx = {g: a for a, g in enumerate(tracts.geoid)}
+        s_idx = {sid: b for b, sid in enumerate(sites.site_id)}
+        ok_bus = np.zeros_like(ok1)
+        rows_b = tp.geoid.map(t_idx); cols_b = tp.site_id.map(s_idx)
+        keep = rows_b.notna() & cols_b.notna()
+        ok_bus[rows_b[keep].astype(int), cols_b[keep].astype(int)] = True
+        ok1 |= ok_bus & cap_pos & sites.walk_ok.values[None, :]
+    def nearest(ok, K=25):      # keep each tract's K nearest admissible sites - slashes model size
+        d2 = np.where(ok, dist, np.inf)
+        keep = np.zeros_like(ok)
+        idx = np.argsort(d2, axis=1)[:, :K]
+        for a in range(ok.shape[0]):
+            cols = idx[a][np.isfinite(d2[a, idx[a]])]
+            keep[a, cols] = True
+        return keep
+    ti0, sj0 = np.nonzero(nearest(ok0))
+    ti1, sj1 = np.nonzero(nearest(ok1))
     ti = np.concatenate([ti0, ti1]); sj = np.concatenate([sj0, sj1])
     grp = np.concatenate([np.zeros(len(ti0), int), np.ones(len(ti1), int)])
     nP = len(ti)
@@ -114,7 +139,7 @@ def solve(demand_lo, demand_hi, supply_lo, supply_hi, lbs_per_visit, reach_walk,
             lo[nY:] = hi[nY:] = open_new
         integ = np.concatenate([np.zeros(nY), np.ones(nC)])
         res = milp(c, constraints=LinearConstraint(A, lb_con, ub), bounds=Bounds(lo, hi),
-                   integrality=integ, options={"time_limit": 60, "mip_rel_gap": 0.005})
+                   integrality=integ, options={"time_limit": 60, "mip_rel_gap": 0.002})
         if res.x is None:
             return None
         return res.x[:nY].reshape(4, nP), np.round(res.x[nY:]).astype(int)
@@ -181,8 +206,12 @@ sb.caption("Supply range and pounds per visit are placeholders. Replace with ope
 sb.header("Reach and capacity")
 reach_walk = sb.slider("Reach without a car (miles, walking)", 0.25, 2.0, 0.5, 0.25)
 reach_car = sb.slider("Reach with a car (miles, driving)", 1.0, 6.0, 3.0, 0.5)
+use_transit = sb.checkbox("No-car households can also ride DDOT buses", True,
+                          help="Adds a site to a no-car household's reach when one weekday DDOT route has a stop "
+                               "within ~0.5 mi of both the home tract and the site (June 2026 route network).")
 sb.caption("Households are split by Census vehicle access. No-car households can only use "
-           "walk-up/open sites within walking reach; drive-up-only sites don't count for them.")
+           "walk-up/open sites within walking reach or by a direct DDOT route; drive-up-only "
+           "sites don't count for them.")
 circ = sb.slider("Street-network detour factor", 1.0, 1.6, 1.3, 0.05,
                  help="Straight-line distance is multiplied by this to approximate walking distance on streets.")
 hh_hr = sb.slider("Households served per site-hour", 5, 80, 25, 5)
@@ -199,7 +228,7 @@ priority = sb.radio("Objective", ["Coverage: most households served",
 
 with st.spinner("Solving..."):
     R = solve(d_lo / 100, d_hi / 100, s_lo * 1000, s_hi * 1000, lbs, reach_walk, reach_car, circ, hh_hr, h_cap, new_hours,
-              n_min, n_max, priority, walkup, hot, tuple(cand_types), allow_new)
+              n_min, n_max, priority, walkup, hot, tuple(cand_types), allow_new, use_transit)
 if R is None:
     st.error("No feasible plan. The minimum number of new locations may exceed the candidates selected.")
     st.stop()
@@ -250,29 +279,50 @@ nc_hh = T.food_insecure_hh * T.no_vehicle_share
 
 # ------------------------------------------------------------------ map tab
 with tab_map:
-    m = tr.copy()
+    fcol, mcol = st.columns([1, 4])
+    with fcol:
+        st.markdown("**Layers**")
+        show_tr = st.checkbox("Census tracts", True)
+        show_ex = st.checkbox("Existing sites", True)
+        show_new = st.checkbox("New locations", True)
+        show_bus = st.checkbox("DDOT bus routes", False)
+        st.markdown("**Filters**")
+        min_unmet = st.slider("Min % unmet to show a tract", 0, 100, 0, 5)
+        min_dem = st.slider("Min households seeking/week", 0, 200, 0, 10)
+        acc_opts = sorted(S.iloc[:nE].access.dropna().unique())
+        acc_sel = st.multiselect("Existing-site access", acc_opts, default=acc_opts)
+    m = tr[(tr.unmet_share * 100 >= min_unmet) & (tr.demand >= min_dem)].copy()
     m["radius"] = 60 + 22 * np.sqrt(m.demand)
     m["color"] = m.unmet_share.map(lambda u: [int(60 + 180 * u), int(150 - 110 * u), int(170 - 130 * u), 150])
     m["tip"] = m.apply(lambda r: f"Tract {r.geoid}: {r.demand:.0f} seeking ({r.demand_nc:.0f} no-car), "
                                  f"{r.served:.0f} served, {r.unmet_share:.0%} unmet", axis=1)
     ex_map = S.iloc[:nE].assign(served=R["so"][k][:nE])
-    ex_map["tip"] = ex_map.apply(lambda r: f"{r['name']} (existing): {r.served:.0f} of {r.capacity:.0f} households/week", axis=1)
+    ex_map = ex_map[ex_map.access.isin(acc_sel)]
+    ex_map["tip"] = ex_map.apply(lambda r: f"{r['name']} ({r.access}): {r.served:.0f} of {r.capacity:.0f} households/week", axis=1)
     new_map = S.iloc[nE:][R["x"] == 1].assign(served=R["so"][k][nE:][R["x"] == 1])
     new_map["tip"] = new_map.apply(lambda r: f"NEW: {r['name']} ({r.subtype}): {r.served:.0f} households/week", axis=1)
-    st.pydeck_chart(pdk.Deck(layers=[
-        pdk.Layer("ScatterplotLayer", m, get_position="[lon, lat]", get_radius="radius",
-                  get_fill_color="color", pickable=True),
-        pdk.Layer("ScatterplotLayer", ex_map, get_position="[lon, lat]", get_radius=90,
-                  get_fill_color=[20, 20, 20, 230], get_line_color=[255, 255, 255], stroked=True,
-                  line_width_min_pixels=1, pickable=True),
-        pdk.Layer("ScatterplotLayer", new_map, get_position="[lon, lat]", get_radius=170,
-                  get_fill_color=[255, 200, 0, 240], get_line_color=[0, 0, 0], stroked=True,
-                  line_width_min_pixels=2, pickable=True)],
-        map_style="light", tooltip={"text": "{tip}"},
-        initial_view_state=pdk.ViewState(latitude=42.375, longitude=-83.10, zoom=10.3)))
-    st.caption("Circles = census tracts, sized by households seeking food; teal = demand met, red = unmet. "
-               "Black dots = existing sites. Yellow dots = new locations chosen by the model. "
-               f"Shown: {scen}.")
+    layers = []
+    if show_bus:
+        _, broutes = load_transit()
+        layers.append(pdk.Layer("PathLayer", pd.DataFrame(broutes), get_path="path", get_color=[70, 110, 220, 120],
+                                get_width=30, width_min_pixels=1, pickable=True))
+    if show_tr:
+        layers.append(pdk.Layer("ScatterplotLayer", m, get_position="[lon, lat]", get_radius="radius",
+                                get_fill_color="color", pickable=True))
+    if show_ex:
+        layers.append(pdk.Layer("ScatterplotLayer", ex_map, get_position="[lon, lat]", get_radius=90,
+                                get_fill_color=[20, 20, 20, 230], get_line_color=[255, 255, 255], stroked=True,
+                                line_width_min_pixels=1, pickable=True))
+    if show_new:
+        layers.append(pdk.Layer("ScatterplotLayer", new_map, get_position="[lon, lat]", get_radius=170,
+                                get_fill_color=[255, 200, 0, 240], get_line_color=[0, 0, 0], stroked=True,
+                                line_width_min_pixels=2, pickable=True))
+    with mcol:
+        st.pydeck_chart(pdk.Deck(layers=layers, map_style="light",
+                                 tooltip={"text": "{tip}"} if (show_tr or show_ex or show_new or show_bus) else None,
+                                 initial_view_state=pdk.ViewState(latitude=42.375, longitude=-83.10, zoom=10.3)))
+        st.caption("Circles = census tracts (teal = demand met, red = unmet). Black = existing sites, "
+                   f"yellow = model-chosen new locations, blue lines = DDOT weekday routes. Shown: {scen}.")
 
 # ------------------------------------------------------------------ insights tab
 with tab_ins:
@@ -340,22 +390,41 @@ with tab_loc:
 with tab_tech:
     st.markdown(f"""
 ### Optimization model
-Capacitated maximal-covering location model with car/no-car demand groups, solved as a
-mixed-integer linear program (HiGHS via scipy, 60 s limit, 0.5% gap).
-
-**Decisions.** x_j in {{0,1}}: open candidate host j (existing sites fixed open).
-y_ijgs >= 0: households/week from tract i, group g (car / no-car), served at site j in scenario s.
-
-**Reachability.** Car group: street-adjusted distance <= {reach_car:g} mi, any site.
-No-car group: <= {reach_walk:g} mi and walk-up/open sites only (drive-up-only sites excluded).
-Street adjustment = straight-line distance x {circ:g}. {R["pairs"]:,} reachable tract-site-group pairs in this run.
-
-**Objective.** Maximize the average over 4 scenarios of weighted households served,
-with a 2% tie-break bonus for no-car households and a tiny penalty per opened site.
-
-**Constraints.** (1) Service to each tract-group <= its demand; (2) flow through each site <= capacity
-(x capacity x_j for candidates); (3) total served <= pounds available / pounds per visit;
-(4) {n_min}-{n_max} new locations. Baseline run forces all x_j = 0.
+Capacitated maximal-covering location model with car/no-car demand groups and transit-extended
+reach, solved as a mixed-integer linear program (HiGHS via scipy, 60 s limit, 0.5% gap).
+""")
+    st.markdown("**Sets and parameters**")
+    st.markdown(
+        "$T$: tracts; $E$: existing sites; $C$: candidate hosts; $G=\\{car, nocar\\}$; "
+        "$\\Sigma$: 4 scenarios. $d_{is}^{g}$: weekly demand of group $g$ in tract $i$ "
+        "($d^{car}=(1-\\nu_i)\\,d_{is}$, $d^{nocar}=\\nu_i\\,d_{is}$, with $\\nu_i$ the ACS "
+        "no-vehicle share). $q_j$: site capacity (households/week). $B_s$: pounds available; "
+        "$\\beta$: pounds per visit. $w_i \\ge 1$: priority weight. $\\varepsilon=10^{-3}$, $\\tau=0.02$.")
+    st.markdown("**Admissible pairs** (transportation enters here)")
+    st.latex(r"""P^{car}=\{(i,j):\ \delta\,dist_{ij}\le r_{car}\\}""")
+    st.latex(r"""P^{nocar}=\{(i,j):\ (\delta\,dist_{ij}\le r_{walk}\ \lor\ bus_{ij}=1)\ \land\ walkok_j=1\}""")
+    st.markdown(
+        "$bus_{ij}=1$ when at least one weekday DDOT route (June 2026 network, 37 routes) has a stop "
+        "within 0.4 mi straight-line (~0.5 mi street) of both the tract centre and the site: a "
+        "single-ride, no-transfer approximation built from the City's DDOT stop and route layers. "
+        f"$\\delta={circ:g}$ converts straight-line to street distance. "
+        f"This run: {R['pairs']:,} admissible $(i,j,g)$ pairs.")
+    st.markdown("**Decision variables**")
+    st.latex(r"""x_j\in\{0,1\}\ (j\in C),\qquad y_{ijgs}\ge 0\ \ ((i,j)\in P^{g})""")
+    st.markdown("**Objective**")
+    st.latex(r"""\max\ \frac{1}{|\Sigma|}\sum_{s}\sum_{g}\sum_{(i,j)\in P^{g}} w_i\,(1+\tau\,[g=nocar])\,y_{ijgs}\ -\ \varepsilon\sum_{j\in C} x_j""")
+    st.markdown("**Constraints** (for every scenario $s$)")
+    st.latex(r"""\sum_{j:(i,j)\in P^{g}} y_{ijgs}\ \le\ d_{is}^{g} \qquad \forall i\in T,\ g\in G""")
+    st.latex(r"""\sum_{g}\sum_{i:(i,j)\in P^{g}} y_{ijgs}\ \le\ q_j \quad (j\in E),\qquad \le\ q_j\,x_j \quad (j\in C)""")
+    st.latex(r"""\sum_{g}\sum_{(i,j)\in P^{g}} y_{ijgs}\ \le\ B_s/\beta""")
+    st.latex(r"""n_{min}\ \le\ \sum_{j\in C} x_j\ \le\ n_{max}""")
+    st.markdown(
+        "The $x_j$ are shared across scenarios (two-stage structure: locations now, assignment as "
+        "recourse). $\\varepsilon$ breaks open/closed ties; $\\tau$ breaks car/no-car ties toward the "
+        "group with no alternative. Baseline run: all $x_j=0$, minimum-count rule relaxed. "
+        f"Current bounds: $n_{{min}}={n_min}$, $n_{{max}}={n_max}$; $r_{{walk}}={reach_walk:g}$ mi, "
+        f"$r_{{car}}={reach_car:g}$ mi.")
+    st.markdown("""
 
 ### Data
 | Layer | Source | Vintage |
@@ -371,7 +440,7 @@ Demand rate ({d_lo}-{d_hi}% of food-insecure households/week), supply ({s_lo}k-{
 existing-site hours capped at {h_cap} h/week.
 
 ### Known limits
-- Reach is distance-based; DDOT/SMART transit times not yet included - transit riders are treated as walkers.
+- Bus reach is a same-route, no-transfer approximation without timetables or wait times; SMART suburban routes not included. Replace with GTFS travel-time matrices for rigor.
 - Gleaners / Forgotten Harvest mobile stops are missing from the existing-site layer; current coverage is understated.
 - Demand and supply are estimates, not observed utilization; treat outputs as planning ranges.
 - Recreation-center layer dates from 2016; verify before use as candidates.
